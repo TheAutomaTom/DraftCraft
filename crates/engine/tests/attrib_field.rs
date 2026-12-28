@@ -77,7 +77,9 @@ fn a_renamed_tag_keeps_its_field() {
             "0\nATTDEF\n5\n{h}\n330\n20\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n0.0\n20\n0.0\n30\n0.0\n40\n2.5\n1\n-\n100\nAcDbAttributeDefinition\n3\n{tag}\n2\n{tag}\n70\n0\n"
         )
     };
-    let dxf = DXF.replacen("0\nENDBLK\n5\n21\n", &format!("{}{}0\nENDBLK\n5\n21\n", def("80", "SCALE"), def("81", "NUMBER")), 1);
+    // A checkout on Windows may give the fixture CRLF line ends.
+    let dxf =
+        DXF.replace("\r\n", "\n").replacen("0\nENDBLK\n5\n21\n", &format!("{}{}0\nENDBLK\n5\n21\n", def("80", "SCALE"), def("81", "NUMBER")), 1);
     let mut s = Session::new();
     s.open_drawing(draftcraft_io::read(dxf.as_bytes(), "a.dxf").unwrap(), "a", None);
     s.execute("battman", &json!({ "name": "TITLE", "action": "edit", "tag": "NUMBER", "newTag": "SHEETNO" })).unwrap();

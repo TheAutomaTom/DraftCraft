@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{EntityKind, Handle, RawTag, Unknown};
+use crate::{Attrib, EntityKind, Handle, Insert, RawTag, Unknown};
 
 /// What a file handle stood for when the object it named is one DraftCraft writes itself (under a
 /// new handle on save): a kind and an upper-case name, e.g. `("LAYER", "WALLS")`,
@@ -90,6 +90,40 @@ pub struct Foreign {
     /// attributes as read, by handle: while the entity still matches it, the baseline start the
     /// file stored for its texts is saved as it is (`draftcraft_io`'s `text_marks`).
     pub texts_as_read: BTreeMap<Handle, u64>,
+    /// Extras of block references' attributes (a field's extension dictionary), by the
+    /// reference's handle. An attribute has no handle of its own in the drawing: see
+    /// [`AttribExtra`].
+    pub attribs: BTreeMap<Handle, Vec<AttribExtra>>,
+}
+
+/// What one attribute of a block reference carries beyond the model. It belongs to the attribute
+/// of its reference with its tag (the `nth` of them), and only while that attribute's value is as
+/// read: a field left on an edited value would replace the edit when AutoCAD evaluates it. A copy
+/// of the reference has another handle and so none, and keeps the value as plain text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttribExtra {
+    /// The attribute's handle in the file it came from, which the kept objects name it by.
+    pub handle: Handle,
+    pub tag: String,
+    /// Which of the reference's attributes with this tag, from 0.
+    pub nth: usize,
+    /// The attribute's value as read ([`attrib_value`]).
+    pub value: String,
+    pub extra: ForeignExtra,
+}
+
+/// Which of `ins`'s attributes with its tag (any case) attribute `index` is, from 0.
+fn nth_of_tag(ins: &Insert, index: usize) -> usize {
+    let Some(a) = ins.attribs.get(index) else { return 0 };
+    ins.attribs.iter().take(index).filter(|b| b.tag.eq_ignore_ascii_case(&a.tag)).count()
+}
+
+/// What an attribute shows: its text, and a multiline attribute's multiline text.
+fn attrib_value(a: &Attrib) -> String {
+    match &a.multiline {
+        Some(m) => format!("{}\u{0}{}", a.text.value, m.mtext.contents),
+        None => a.text.value.clone(),
+    }
 }
 
 /// An image definition no image uses: its name in `ACAD_IMAGE_DICT`, the image file, its size in
@@ -137,6 +171,50 @@ impl Foreign {
             && self.unused_images.is_empty()
             && self.plot_style_names.is_empty()
             && self.texts_as_read.is_empty()
+            && self.attribs.is_empty()
+    }
+
+    /// Keep `extra` for attribute `index` of block reference `insert`, which the file it came
+    /// from knows by `handle`.
+    pub fn keep_attrib(&mut self, insert: Handle, ins: &Insert, index: usize, handle: Handle, extra: ForeignExtra) {
+        let Some(a) = ins.attribs.get(index) else { return };
+        let nth = nth_of_tag(ins, index);
+        self.attribs.entry(insert).or_default().push(AttribExtra { handle, tag: a.tag.clone(), nth, value: attrib_value(a), extra });
+    }
+
+    /// The tags of block reference `insert`'s attributes changed from `before` to `after` (the
+    /// same attributes in the same places): each extra follows its attribute.
+    pub fn retag_attribs(&mut self, insert: Handle, before: &Insert, after: &Insert) {
+        let places: Vec<(usize, Handle)> = self.attrib_extras(insert, before).into_iter().map(|(i, x)| (i, x.handle)).collect();
+        let Some(kept) = self.attribs.get_mut(&insert) else { return };
+        for x in kept {
+            let Some((i, _)) = places.iter().find(|(_, h)| *h == x.handle) else { continue };
+            let Some(a) = after.attribs.get(*i) else { continue };
+            x.tag.clone_from(&a.tag);
+            x.nth = nth_of_tag(after, *i);
+        }
+    }
+
+    /// The extras that still belong to attributes of block reference `insert`, each with its
+    /// attribute's place in `ins`.
+    pub fn attrib_extras<'a>(&'a self, insert: Handle, ins: &Insert) -> Vec<(usize, &'a AttribExtra)> {
+        let Some(kept) = self.attribs.get(&insert) else { return Vec::new() };
+        // Each attribute's place by its tag and which of them it is, so that a reference with
+        // many attributes is not searched once per extra.
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut places: BTreeMap<(String, usize), (usize, &Attrib)> = BTreeMap::new();
+        for (i, a) in ins.attribs.iter().enumerate() {
+            let tag = a.tag.to_ascii_uppercase();
+            let n = seen.entry(tag.clone()).or_default();
+            places.insert((tag, *n), (i, a));
+            *n = n.saturating_add(1);
+        }
+        kept.iter()
+            .filter_map(|x| {
+                let (i, a) = places.get(&(x.tag.to_ascii_uppercase(), x.nth))?;
+                (attrib_value(a) == x.value).then_some((*i, x))
+            })
+            .collect()
     }
 
     /// The entities with a geometry record in the data store: an `ACDSRECORD` naming the entity

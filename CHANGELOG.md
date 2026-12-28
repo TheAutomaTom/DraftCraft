@@ -11,6 +11,9 @@ How to write it (see AGENTS.md):
 
 ## Unreleased
 
+### Fixed
+- Fields in block attributes, such as view title and title block numbers, are no longer lost when a DWG or DXF is opened and saved.
+
 ## 3.6.0
 
 ### New

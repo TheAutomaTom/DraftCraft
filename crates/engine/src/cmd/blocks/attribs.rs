@@ -182,11 +182,25 @@ pub(super) fn reference_count(d: &draftcraft_doc::Drawing, name: &str) -> usize 
 /// their values survive a tag change of the definition. Returns how many references there were.
 pub(super) fn rename_tag(s: &mut Session, name: &str, old: &str, new: &str) -> Result<usize> {
     let d = s.doc_mut()?;
-    Ok(update_references(d, name, |ins| {
-        for a in ins.attribs.iter_mut().filter(|a| a.tag.eq_ignore_ascii_case(old)) {
-            a.tag = new.to_string();
+    let mut renamed = Vec::new();
+    let n = update_reference_entities(d, name, |e| {
+        let handle = e.handle;
+        if let EntityKind::Insert(ins) = &mut e.kind {
+            let before = ins.clone();
+            for a in ins.attribs.iter_mut().filter(|a| a.tag.eq_ignore_ascii_case(old)) {
+                a.tag = new.to_string();
+            }
+            renamed.push((handle, before, ins.clone()));
         }
-    }))
+    });
+    // Their fields go with them.
+    if renamed.iter().any(|(h, _, _)| d.foreign.attribs.contains_key(h)) {
+        let foreign = Arc::make_mut(&mut d.foreign);
+        for (h, before, after) in &renamed {
+            foreign.retag_attribs(*h, before, after);
+        }
+    }
+    Ok(n)
 }
 
 /// The attribute definitions of `blk` that references carry (constant ones are not).

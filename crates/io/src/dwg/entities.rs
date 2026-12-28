@@ -40,6 +40,8 @@ struct Names<'a> {
 /// What an entity refers to that the objects pass keeps with the drawing's other foreign data:
 /// its extension dictionary, the objects that react to it, its material.
 pub(super) struct Link {
+    /// An attribute's block reference and its place among that reference's attributes.
+    pub attrib: Option<(u64, usize)>,
     pub xdictionary: u64,
     pub reactors: Vec<u64>,
     pub material: u64,
@@ -2879,6 +2881,16 @@ impl Waiting {
     }
 }
 
+/// Note on the links of the attributes `handles` (in order) that block reference `insert` has
+/// them, and where.
+fn mark_attributes(links: &mut HashMap<u64, Link>, handles: &[u64], insert: u64) {
+    for (index, a) in handles.iter().enumerate() {
+        if let Some(link) = links.get_mut(a) {
+            link.attrib = Some((insert, index));
+        }
+    }
+}
+
 /// Read the entities into `d`, each into the space or block that owns it, in the block's order.
 /// Returns the handles of the objects read.
 pub(super) fn read(
@@ -2920,7 +2932,14 @@ pub(super) fn read(
         if refs.xdictionary != 0 || !refs.reactors.is_empty() || refs.material != 0 || annotative.is_some() || dec.sun != 0 {
             links.insert(
                 o.handle,
-                Link { xdictionary: refs.xdictionary, reactors: refs.reactors.clone(), material: refs.material, annotative, sun: dec.sun },
+                Link {
+                    attrib: None,
+                    xdictionary: refs.xdictionary,
+                    reactors: refs.reactors.clone(),
+                    material: refs.material,
+                    annotative,
+                    sun: dec.sun,
+                },
             );
         }
         let record = match reopened.as_ref().and_then(|r| r.entity()).map(|h| h.space) {
@@ -3007,6 +3026,7 @@ pub(super) fn read(
                 i.attribs.push(a);
             }
         }
+        mark_attributes(&mut links, &handles, h);
         read.extend(handles);
         read.insert(list.seqend);
     }

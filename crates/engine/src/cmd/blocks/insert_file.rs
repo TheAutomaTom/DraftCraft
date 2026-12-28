@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use draftcraft_doc::foreign::ForeignExtra;
 use draftcraft_doc::{Block, Drawing, Entity, EntityKind, Handle};
 use serde_json::{Value, json};
 
@@ -216,6 +217,19 @@ pub(super) fn adopt(d: &mut Drawing, src: &Drawing, e: &Entity, renames: &BTreeM
         let foreign = Arc::make_mut(&mut d.foreign);
         foreign.adopt_tree(&src.foreign, &tree, &fresh, e.handle);
         foreign.entities.entry(e.handle).or_default().xdict = fresh.first().copied();
+    }
+    // A block reference's attributes keep their fields the same way.
+    if let EntityKind::Insert(i) = &e.kind {
+        for (index, x) in src.foreign.attrib_extras(old, i) {
+            let Some(root) = x.extra.xdict else { continue };
+            let tree = src.foreign.tree(root);
+            let attrib = d.new_handle();
+            let fresh: Vec<Handle> = (0..tree.len() + 2).map(|_| d.new_handle()).collect();
+            let foreign = Arc::make_mut(&mut d.foreign);
+            foreign.adopt_tree(&src.foreign, &tree, &fresh, attrib);
+            let extra = ForeignExtra { xdict: fresh.first().copied(), ..ForeignExtra::default() };
+            foreign.keep_attrib(e.handle, i, index, attrib, extra);
+        }
     }
     match &mut e.kind {
         EntityKind::Insert(i) => {

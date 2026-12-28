@@ -16,8 +16,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use draftcraft_doc::foreign::{Foreign, ForeignExtra, ForeignKey, ForeignObject};
-use draftcraft_doc::{Drawing, Entity, EntityKind, Handle, RawTag, Unknown};
+use draftcraft_doc::foreign::{AttribExtra, Foreign, ForeignExtra, ForeignKey, ForeignObject};
+use draftcraft_doc::{Drawing, Entity, EntityKind, Handle, Insert, RawTag, Unknown};
 use draftcraft_dxf::{SectionRef, Tag};
 
 /// Named object dictionary entries DraftCraft writes itself from its model (plus every key that
@@ -349,7 +349,10 @@ pub(crate) fn read(secs: &[SectionRef<'_>], d: &mut Drawing) {
     let get = |name: &str| secs.iter().find(|s| s.name == name).map(|s| split(s.tags)).unwrap_or_default();
     let (classes, tables, blocks, entities, objects) = (get("CLASSES"), get("TABLES"), get("BLOCKS"), get("ENTITIES"), get("OBJECTS"));
     // The drawing's entities by handle: whether each is of a type DraftCraft doesn't model.
-    let ents = entity_types(d);
+    let mut ents = entity_types(d);
+    // Attributes are entities too, which the drawing holds inside their block references.
+    let attribs = attrib_places(blocks.iter().chain(&entities).map(|(k, _, t)| (k.as_str(), *t)), &ents);
+    ents.extend(attribs.keys().map(|h| (h.clone(), false)));
     let ids = identities(&tables, &blocks, &objects);
     // Extension dictionaries of entities and records: owner → dictionary.
     let xdict_of = extension_dictionaries(&tables, &blocks, &entities, &objects);
@@ -399,6 +402,9 @@ pub(crate) fn read(secs: &[SectionRef<'_>], d: &mut Drawing) {
             continue;
         }
         let Some(h) = head(t).handle else { continue };
+        if attribs.contains_key(&h) {
+            continue;
+        }
         let Some(&unknown) = ents.get(&h) else { continue };
         let mut x = extra(kind, t, true, unknown, &kept);
         let Some(hh) = handle(&h) else { continue };
@@ -412,6 +418,7 @@ pub(crate) fn read(secs: &[SectionRef<'_>], d: &mut Drawing) {
         }
     }
     put_xdata(d, xdata_of);
+    keep_attrib_extras(d, &mut f, blocks.iter().chain(&entities).map(|(k, _, t)| (k.as_str(), *t)), &attribs, &kept);
     let layout_records = objects.iter().filter(|(k, _, _)| k == "LAYOUT");
     for (kind, _, t) in tables.iter().chain(blocks.iter().filter(|(k, _, _)| k == "BLOCK")).chain(layout_records) {
         let Some(key) = head(t).handle.and_then(|h| ids.get(&h).cloned()) else { continue };
@@ -456,7 +463,8 @@ pub(crate) fn read(secs: &[SectionRef<'_>], d: &mut Drawing) {
     for o in &f.objects {
         note(&o.tags);
     }
-    for x in f.entities.values().chain(f.records.values()) {
+    let attrib_extras = f.attribs.values().flatten().map(|a| &a.extra);
+    for x in f.entities.values().chain(f.records.values()).chain(attrib_extras) {
         note(&x.xdata);
         note(&x.props);
     }
@@ -480,6 +488,62 @@ pub(crate) fn read(secs: &[SectionRef<'_>], d: &mut Drawing) {
     if !f.is_empty() {
         d.foreign = Arc::new(f);
     }
+}
+
+/// Keep the extension dictionary and reactors of the attributes that have kept ones.
+fn keep_attrib_extras<'a>(
+    d: &Drawing,
+    f: &mut Foreign,
+    records: impl Iterator<Item = (&'a str, &'a [Tag])>,
+    attribs: &HashMap<String, (Handle, usize)>,
+    kept: &HashSet<String>,
+) {
+    // Block references by handle, those in block definitions too.
+    let inserts: HashMap<Handle, &Insert> = all_entities(d)
+        .filter_map(|e| match &e.kind {
+            EntityKind::Insert(i) => Some((e.handle, i)),
+            _ => None,
+        })
+        .collect();
+    for (kind, t) in records {
+        if kind != "ATTRIB" {
+            continue;
+        }
+        let hd = head(t);
+        let Some((h, (insert, index))) = hd.handle.as_ref().and_then(|h| Some((handle(h)?, *attribs.get(h)?))) else { continue };
+        let x = ForeignExtra {
+            xdict: hd.xdict.filter(|x| kept.contains(x)).and_then(|x| handle(&x)),
+            reactors: hd.reactors.iter().filter(|r| kept.contains(*r)).filter_map(|r| handle(r)).collect(),
+            ..ForeignExtra::default()
+        };
+        if !x.is_empty()
+            && let Some(i) = inserts.get(&insert)
+        {
+            f.keep_attrib(insert, i, index, h, x);
+        }
+    }
+}
+
+/// The attributes among `records` (BLOCKS and ENTITIES, in order), by handle: each one's block
+/// reference and its place among that reference's attributes.
+fn attrib_places<'a>(records: impl Iterator<Item = (&'a str, &'a [Tag])>, entities: &HashMap<String, bool>) -> HashMap<String, (Handle, usize)> {
+    let mut out = HashMap::new();
+    let mut at: Option<(Handle, usize)> = None;
+    for (kind, tags) in records {
+        match kind {
+            "INSERT" => at = head(tags).handle.filter(|h| entities.contains_key(h)).and_then(|h| handle(&h)).map(|h| (h, 0)),
+            "ATTRIB" => {
+                if let Some((insert, index)) = &mut at {
+                    if let Some(h) = head(tags).handle.filter(|h| !entities.contains_key(h)) {
+                        out.insert(h, (*insert, *index));
+                    }
+                    *index = index.saturating_add(1);
+                }
+            }
+            _ => at = None,
+        }
+    }
+    out
 }
 
 fn entity_types(drawing: &Drawing) -> HashMap<String, bool> {
@@ -771,6 +835,14 @@ struct Map<'a> {
 }
 
 impl Map<'_> {
+    /// Send references to each old handle to the new one: (old, new).
+    fn rename(&mut self, handles: Vec<(String, String)>) {
+        for (old, new) in handles {
+            self.raw.insert(old.clone());
+            self.alive.insert(old, new);
+        }
+    }
+
     /// The written handle for a kept reference, `Some("0")` for the null handle, `None` when what
     /// it named is gone.
     fn get(&self, old: &str) -> Option<String> {
@@ -982,9 +1054,10 @@ pub(crate) fn finish(tags: &mut Vec<Tag>, d: &Drawing, reactors: &HashMap<Handle
     let root = objects.first().filter(|(k, _, _)| is_dictionary(k)).map(|(_, s, _)| *s);
     let root_keys: HashSet<String> =
         objects.iter().find(|(_, s, _)| Some(*s) == root).map(|(_, _, t)| entries(t).into_iter().map(|(k, _)| up(&k)).collect()).unwrap_or_default();
+    let (attrib_x, attrib_handles) = attribute_records(d, &recs, tags);
     // Extension dictionaries that go on a written record (one without its own).
     let mut block = String::new();
-    let mut attached: HashSet<String> = HashSet::new();
+    let mut attached: HashSet<String> = attrib_x.values().filter_map(|x| x.xdict).map(Handle::hex).collect();
     for r in &recs {
         if r.kind == "BLOCK" {
             block = up(&val(body(r), 2).unwrap_or_default());
@@ -1057,7 +1130,8 @@ pub(crate) fn finish(tags: &mut Vec<Tag>, d: &Drawing, reactors: &HashMap<Handle
         alive.insert(o.handle.hex(), format!("{:X}", fresh.take()));
     }
     let entities: HashSet<String> = all_entities(d).map(|e| e.handle.hex()).filter(|h| written.contains(h)).collect();
-    let map = Map { f, alive, raw: objs.keys().cloned().collect(), roles, entities };
+    let mut map = Map { f, alive, raw: objs.keys().cloned().collect(), roles, entities };
+    map.rename(attrib_handles);
     let mut out: Vec<Tag> = Vec::with_capacity(tags.len() + f.objects.iter().map(|o| o.tags.len() + 1).sum::<usize>());
     let mut block = String::new();
     for r in &recs {
@@ -1100,7 +1174,7 @@ pub(crate) fn finish(tags: &mut Vec<Tag>, d: &Drawing, reactors: &HashMap<Handle
             header_handles(b, &map.alive, &mut out);
             continue;
         }
-        let x = extra_for(f, &xd, r, b, &block);
+        let x = attrib_x.get(&r.start).map(|x| Cow::Borrowed(*x)).or_else(|| extra_for(f, &xd, r, b, &block));
         if x.is_none() && Some(r.start) != root {
             out.extend(b.iter().cloned());
             continue;
@@ -1115,6 +1189,44 @@ pub(crate) fn finish(tags: &mut Vec<Tag>, d: &Drawing, reactors: &HashMap<Handle
         *t = Tag::s(5, format!("{top:X}"));
     }
     *tags = out;
+}
+
+/// The kept extras of attributes, by their written record, and the written handle of each such
+/// attribute by the one the kept objects name it by: (old, new).
+fn attribute_records<'a>(d: &'a Drawing, recs: &[Rec], tags: &[Tag]) -> (HashMap<usize, &'a ForeignExtra>, Vec<(String, String)>) {
+    let f = d.foreign.as_ref();
+    let body = |r: &Rec| tags.get(r.start + 1..r.end).unwrap_or(&[]);
+    let mut attrib_x: HashMap<usize, &ForeignExtra> = HashMap::new();
+    let mut attrib_handles: Vec<(String, String)> = Vec::new();
+    let inserts: HashMap<Handle, Vec<(usize, &AttribExtra)>> = all_entities(d)
+        .filter_map(|e| match &e.kind {
+            EntityKind::Insert(i) => Some((e.handle, f.attrib_extras(e.handle, i).into_iter().collect::<Vec<_>>())),
+            _ => None,
+        })
+        .filter(|(_, x)| !x.is_empty())
+        .collect();
+    let mut wanted: HashMap<usize, &AttribExtra> = HashMap::new();
+    let mut index = 0_usize;
+    for r in recs {
+        match r.kind.as_str() {
+            "INSERT" => {
+                let kept = head(body(r)).handle.and_then(|h| handle(&h)).and_then(|h| inserts.get(&h));
+                wanted = kept.map(|k| k.iter().copied().collect()).unwrap_or_default();
+                index = 0;
+            }
+            "ATTRIB" => {
+                if let Some(a) = wanted.get(&index) {
+                    attrib_x.insert(r.start, &a.extra);
+                    if let Some(h) = head(body(r)).handle {
+                        attrib_handles.push((a.handle.hex(), h));
+                    }
+                }
+                index = index.saturating_add(1);
+            }
+            _ => wanted.clear(),
+        }
+    }
+    (attrib_x, attrib_handles)
 }
 
 /// The number of each written class (500 for the first), by name: the writer's own classes, then

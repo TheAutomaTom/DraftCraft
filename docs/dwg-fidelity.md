@@ -198,8 +198,16 @@ Read now (`crates/dwg/src/read/fields.rs`), from 2000 on, each as AutoCAD's DXF 
 
 All 3,735 fields of the corpus (2000, 2010, 2013 and 2018 files) read to their last bit, and the
 94 files keep every field they read when saved as DWG. Still left out: fields of table cells
-(with TABLECONTENT, 18 files) and fields in an attribute's extension dictionary (2 files): both
-readers leave an ATTRIB's extension dictionary out. Test: `fields_roundtrip`.
+(with TABLECONTENT, 18 files). Test: `fields_roundtrip`.
+
+A block reference's attributes keep their fields too (view title and title block numbers): both
+readers keep an ATTRIB's extension dictionary and reactors, by its reference, tag and place
+among attributes of that tag, and both writers put them back on that attribute under its new
+handle. They are written only while the attribute's value is as read: an edited value is plain
+text (undo brings the field back), a copy of the reference keeps the value as plain text, and an
+erased or exploded reference leaves no field behind. A drawing inserted as a file keeps them.
+An attribute's own extended data is still not kept. Test: `attrib_fields_roundtrip`,
+`attrib_field` (engine).
 
 ### 3D
 

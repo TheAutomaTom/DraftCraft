@@ -880,7 +880,9 @@ fn keep(src: &Source, dec: &mut Decoded, modelled: &HashSet<u64>, d: &mut Drawin
     let Source { file, root, .. } = *src;
     let Decoded { objs, order, read, root_entries, .. } = dec;
     let root_keys: HashMap<u64, String> = root_entries.iter().map(|(k, h)| (*h, k.clone())).collect();
-    let ents = entity_types(d);
+    let mut ents = entity_types(d);
+    // Attributes are entities too, which the drawing holds inside their block references.
+    ents.extend(src.links.iter().filter(|(_, l)| l.attrib.is_some()).map(|(h, _)| (*h, false)));
     let ids = identities(src, objs, root_entries);
     let records = record_extras(src, &ids);
     let mut xdict_of: HashMap<u64, u64> = src.links.iter().filter(|(_, l)| l.xdictionary != 0).map(|(h, l)| (*h, l.xdictionary)).collect();
@@ -933,7 +935,7 @@ fn keep(src: &Source, dec: &mut Decoded, modelled: &HashSet<u64>, d: &mut Drawin
         reactors: reactors.iter().filter(|r| kept.contains(r)).map(|r| Handle(*r)).collect(),
         ..ForeignExtra::default()
     };
-    for (h, l) in src.links {
+    for (h, l) in src.links.iter().filter(|(_, l)| l.attrib.is_none()) {
         let Some(&unknown) = ents.get(h) else { continue };
         let mut x = extra(l.xdictionary, &l.reactors);
         if !unknown && l.material != 0 {
@@ -944,6 +946,31 @@ fn keep(src: &Source, dec: &mut Decoded, modelled: &HashSet<u64>, d: &mut Drawin
         }
         if !x.is_empty() {
             foreign.entities.insert(Handle(*h), x);
+        }
+    }
+    let mut attribs: Vec<(u64, usize, u64, ForeignExtra)> = src
+        .links
+        .iter()
+        .filter_map(|(h, l)| {
+            let (insert, index) = l.attrib?;
+            let x = extra(l.xdictionary, &l.reactors);
+            (!x.is_empty()).then_some((insert, index, *h, x))
+        })
+        .collect();
+    attribs.sort_by_key(|(insert, index, _, _)| (*insert, *index));
+    // Block references by handle, those in block definitions too.
+    let inserts: HashMap<Handle, &draftcraft_doc::Insert> = std::iter::once(&d.model)
+        .chain(d.layouts.iter().map(|l| &l.entities))
+        .chain(d.blocks.values().map(|b| &b.entities))
+        .flat_map(|s| s.iter())
+        .filter_map(|e| match &e.kind {
+            EntityKind::Insert(i) => Some((e.handle, i)),
+            _ => None,
+        })
+        .collect();
+    for (insert, index, h, x) in attribs {
+        if let Some(i) = inserts.get(&Handle(insert)) {
+            foreign.keep_attrib(Handle(insert), i, index, Handle(h), x);
         }
     }
     // A layer's material and a viewport's or view's sun, as the DXF reader keeps them.
@@ -971,7 +998,8 @@ fn keep(src: &Source, dec: &mut Decoded, modelled: &HashSet<u64>, d: &mut Drawin
     for o in &foreign.objects {
         note(&o.tags);
     }
-    for x in foreign.entities.values().chain(foreign.records.values()) {
+    let attrib_extras = foreign.attribs.values().flatten().map(|a| &a.extra);
+    for x in foreign.entities.values().chain(foreign.records.values()).chain(attrib_extras) {
         note(&x.xdata);
         note(&x.props);
     }
@@ -990,6 +1018,7 @@ fn keep(src: &Source, dec: &mut Decoded, modelled: &HashSet<u64>, d: &mut Drawin
         f.objects.extend(foreign.objects);
         f.dictionary.extend(foreign.dictionary);
         f.classes.extend(foreign.classes);
+        f.attribs.extend(foreign.attribs);
         for (h, x) in foreign.entities {
             let e = f.entities.entry(h).or_default();
             e.xdict = x.xdict;

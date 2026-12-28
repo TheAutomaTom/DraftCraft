@@ -76,6 +76,26 @@ pub(crate) fn find_file(path: &str, host: Option<&str>) -> Option<std::path::Pat
     load::find(path, host.map(std::path::Path::new), false).ok()
 }
 
+/// As [`find_file`], saying why there is no file to read: not there, not allowed, or not
+/// reachable.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn locate_file(path: &str, host: Option<&str>) -> std::result::Result<std::path::PathBuf, String> {
+    let host = host.map(std::path::Path::new);
+    load::find(path, host, false).map_err(|missing| {
+        if let load::Missing::Refused(why) = missing {
+            return format!("not opened, {why}");
+        }
+        // The file system may know more than "no such file" (a folder that can't be entered).
+        match crate::doc_path::resolve(path, host).map(std::fs::metadata) {
+            Ok(Ok(_)) => "not a file".to_string(),
+            Ok(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => e.to_string(),
+            Ok(Err(_)) => "file not found".to_string(),
+            // A relative path in a drawing not saved yet, for one.
+            Err(_) => "file not found".to_string(),
+        }
+    })
+}
+
 /// The open drawing's path (xref paths are relative to its folder).
 fn host(s: &Session) -> Option<String> {
     s.state().ok().and_then(|st| st.path.clone())

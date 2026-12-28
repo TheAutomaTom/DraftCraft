@@ -58,7 +58,7 @@ fn shown(s: &Session, i: &Image) -> Option<Vec<u8>> {
 
 /// The first page of the PDF file at `path`, rendered at `dpi`.
 fn page_pixels(path: &Path, dpi: f64) -> Option<Vec<u8>> {
-    Some(draftcraft_io::pdf_read::rasterize(&std::fs::read(path).unwrap(), 0, dpi).unwrap().rgba().to_vec())
+    Some(draftcraft_io::pdf_read::rasterize(&std::sync::Arc::new(std::fs::read(path).unwrap()), 0, dpi).unwrap().rgba().to_vec())
 }
 
 fn images(s: &Session) -> Vec<Image> {

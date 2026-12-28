@@ -11,6 +11,8 @@
 //! PDF files are hostile input: the input size, page count, objects and points are capped, and
 //! the reader runs inside `catch_unwind` (craft-pdf's guards), so a damaged file is an error.
 
+use std::sync::Arc;
+
 use craft_pdf::interpret::font::Glyph;
 use craft_pdf::interpret::{
     BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image as PdfImage, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
@@ -26,8 +28,8 @@ use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 
 use crate::{IoError, Result};
 
-/// Largest PDF file read (bytes).
-pub const MAX_PDF_BYTES: usize = 256 << 20;
+/// Largest PDF file read (bytes); the engine refuses a larger file before reading it.
+pub use draftcraft_doc::MAX_PDF_BYTES;
 /// Most pages listed.
 pub const MAX_PAGES: usize = 10_000;
 /// Most objects imported from one page.
@@ -45,18 +47,25 @@ fn bad(e: impl std::fmt::Display) -> IoError {
     IoError::Format(format!("PDF: {e}"))
 }
 
-fn open(bytes: &[u8]) -> Result<craft_pdf::syntax::Pdf> {
+/// Open the file over its shared bytes, without copying them (they can be gigabytes).
+fn open(bytes: &Arc<Vec<u8>>) -> Result<craft_pdf::syntax::Pdf> {
     if bytes.len() > MAX_PDF_BYTES {
         return Err(bad(format!("the file is larger than {} MB", MAX_PDF_BYTES >> 20)));
     }
     if !bytes.starts_with(b"%PDF") && !bytes.get(..1024).unwrap_or(bytes).windows(4).any(|w| w == b"%PDF") {
         return Err(bad("not a PDF file"));
     }
-    std::panic::catch_unwind(|| craft_pdf::open_slice(bytes, None)).map_err(|_| bad("the file can't be read"))?.map_err(|e| bad(format!("{e:?}")))
+    // The reader's own default input limit is lower than ours.
+    let options = craft_pdf::OpenOptions { max_input_bytes: MAX_PDF_BYTES, ..Default::default() };
+    craft_pdf::open_with_options(bytes.clone(), None, &options).map_err(|e| match e {
+        craft_pdf::OpenError::Load(craft_pdf::syntax::LoadPdfError::Decryption(_)) => bad("the file is protected by a password"),
+        craft_pdf::OpenError::Load(craft_pdf::syntax::LoadPdfError::Invalid) => bad("the file is damaged or not a valid PDF"),
+        e => bad(e),
+    })
 }
 
 /// Each page's width and height in points, as shown (a rotated page is turned).
-pub fn pages(bytes: &[u8]) -> Result<Vec<(f64, f64)>> {
+pub fn pages(bytes: &Arc<Vec<u8>>) -> Result<Vec<(f64, f64)>> {
     let pdf = open(bytes)?;
     let pages = pdf.pages();
     let out: Vec<(f64, f64)> = pages.iter().take(MAX_PAGES).map(|p| p.render_dimensions()).map(|(w, h)| (f64::from(w), f64::from(h))).collect();
@@ -80,7 +89,7 @@ fn raster_scale(w: f64, h: f64, wanted: f64) -> f64 {
 
 /// Page `index` (from 0) as pixels on white paper, at up to `dpi` dots per inch (less for a page
 /// too large for [`MAX_RASTER_SIDE`] and [`MAX_RASTER_PIXELS`]).
-pub fn rasterize(bytes: &[u8], index: usize, dpi: f64) -> Result<Raster> {
+pub fn rasterize(bytes: &Arc<Vec<u8>>, index: usize, dpi: f64) -> Result<Raster> {
     let pdf = open(bytes)?;
     let page = page(&pdf, index)?;
     let (w, h) = page.render_dimensions();
@@ -98,7 +107,7 @@ pub fn rasterize(bytes: &[u8], index: usize, dpi: f64) -> Result<Raster> {
 ///
 /// `region` is `[x, y, w, h]` in points. The returned raster's [`Raster::source`] is the
 /// rectangle actually drawn (intersected with the page and snapped to pixels).
-pub fn rasterize_region(bytes: &[u8], index: usize, ppp: f64, region: [f64; 4]) -> Result<Raster> {
+pub fn rasterize_region(bytes: &Arc<Vec<u8>>, index: usize, ppp: f64, region: [f64; 4]) -> Result<Raster> {
     let pdf = open(bytes)?;
     let page = page(&pdf, index)?;
     let (pw, ph) = page.render_dimensions();
@@ -172,7 +181,7 @@ pub struct ImportNotes {
 
 /// Page `index` (from 0) as DraftCraft objects in points, the page's lower-left corner at the
 /// origin, y up.
-pub fn import(bytes: &[u8], index: usize, opts: ImportOptions) -> Result<(Vec<ImportedShape>, ImportNotes)> {
+pub fn import(bytes: &Arc<Vec<u8>>, index: usize, opts: ImportOptions) -> Result<(Vec<ImportedShape>, ImportNotes)> {
     let pdf = open(bytes)?;
     let page = page(&pdf, index)?;
     let (w, h) = page.render_dimensions();
@@ -194,7 +203,7 @@ pub fn import(bytes: &[u8], index: usize, opts: ImportOptions) -> Result<(Vec<Im
 /// [`import`] with plain arguments and a text error, the form the engine's hook takes: the
 /// shapes, how many images were left out and whether the page had more than was read.
 pub fn import_flat(
-    bytes: &[u8],
+    bytes: &Arc<Vec<u8>>,
     index: usize,
     vectors: bool,
     fills: bool,
@@ -738,7 +747,7 @@ mod tests {
     use super::*;
 
     /// A one-page PDF with a stroked line, a stroked curve, a red filled square and a text.
-    fn sample_pdf() -> Vec<u8> {
+    fn sample_pdf() -> Arc<Vec<u8>> {
         let content = b"q 2 w 0 0 1 RG 72 72 m 144 72 l S 72 144 m 100 200 150 200 180 144 c S 1 0 0 rg 200 200 50 50 re f Q \
 BT /F1 12 Tf 72 300 Td (Hi there) Tj ET";
         let mut objs: Vec<Vec<u8>> = Vec::new();
@@ -764,7 +773,7 @@ BT /F1 12 Tf 72 300 Td (Hi there) Tj ET";
             out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
         }
         out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
-        out
+        Arc::new(out)
     }
 
     #[test]
@@ -806,10 +815,11 @@ BT /F1 12 Tf 72 300 Td (Hi there) Tj ET";
 
     #[test]
     fn hostile_input_is_an_error() {
-        assert!(pages(b"not a pdf").is_err());
-        assert!(pages(b"%PDF-1.4\n garbage").is_err());
-        let mut cut = sample_pdf();
+        assert!(pages(&Arc::new(b"not a pdf".to_vec())).is_err());
+        assert!(pages(&Arc::new(b"%PDF-1.4\n garbage".to_vec())).is_err());
+        let mut cut = sample_pdf().to_vec();
         cut.truncate(cut.len() / 2);
+        let cut = Arc::new(cut);
         let _ = pages(&cut);
         let _ = import(&cut, 0, ImportOptions::default());
     }

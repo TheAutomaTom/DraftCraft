@@ -173,6 +173,10 @@ impl Underlay {
     }
 }
 
+/// Largest PDF file read (bytes), for underlays and PDFIMPORT: large architectural plan sets. The
+/// whole file is held in memory while a drawing shows a page of it.
+pub const MAX_PDF_BYTES: usize = 2000 << 20;
+
 /// PDF points per inch: an underlay's page is measured in points, its reference scale in drawing
 /// units per inch.
 pub const POINTS_PER_INCH: f64 = 72.0;

@@ -419,14 +419,19 @@ fn read_pages(app: &mut CadApp, v: &mut PdfDlg) {
     if v.pages.is_some() || v.pages_error.is_some() || path.is_empty() {
         return;
     }
-    let pages = app.session.execute("pdfunderlay.pages", &json!({ "path": path })).ok().and_then(|r| r["pages"].as_u64());
+    let answer = app.session.execute("pdfunderlay.pages", &json!({ "path": path }));
+    let why = answer.as_ref().err().map(ToString::to_string);
+    let pages = answer.ok().and_then(|r| r["pages"].as_u64());
     match pages.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0) {
         Some(n) => {
             v.pages = Some(n);
             v.thumbs = vec![Thumb::Waiting; n.min(MAX_THUMBS)];
             v.page = v.page.clamp(1, i32::try_from(n).unwrap_or(i32::MAX));
         }
-        None => v.pages_error = Some(crate::tl!("Could not read PDF pages.").to_string()),
+        None => {
+            let said = crate::tl!("Could not read PDF pages.");
+            v.pages_error = Some(why.map_or_else(|| said.to_string(), |why| format!("{said}\n{why}")));
+        }
     }
 }
 

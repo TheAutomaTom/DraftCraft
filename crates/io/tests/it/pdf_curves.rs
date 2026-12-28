@@ -79,7 +79,7 @@ fn a_dashed_curve_is_still_drawn_in_dashes() {
 #[test]
 fn pdfimport_reads_a_draftcraft_pdf_back_as_arcs_circles_and_lines() {
     let bytes = plot(&drawing());
-    let (shapes, _) = pdf_read::import(&bytes, 0, pdf_read::ImportOptions::default()).unwrap();
+    let (shapes, _) = pdf_read::import(&std::sync::Arc::new(bytes), 0, pdf_read::ImportOptions::default()).unwrap();
     let count = |f: fn(&EntityKind) -> bool| shapes.iter().filter(|s| f(&s.kind)).count();
     assert_eq!(count(|k| matches!(k, EntityKind::Circle(_))), 1, "the circle");
     assert_eq!(count(|k| matches!(k, EntityKind::Arc(_))), 1, "the arc");

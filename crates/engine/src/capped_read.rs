@@ -33,6 +33,10 @@ pub fn read_capped(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     // the metadata length (which a device may misreport).
     let mut buf = Vec::new();
     let cap = (max as u64).saturating_add(1);
+    // Room for the whole file at once: growing as it is read would take up to twice a large file's
+    // size. A file too large for the memory left is an error, not a crash.
+    let expected = usize::try_from(meta.len().min(cap)).unwrap_or(usize::MAX);
+    buf.try_reserve_exact(expected).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "not enough memory to read the file"))?;
     let read = file.take(cap).read_to_end(&mut buf)?;
     if read as u64 > max as u64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("file is larger than the {max}-byte limit")));

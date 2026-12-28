@@ -93,7 +93,7 @@ fn file_bytes(s: &Session, cmd: &str, p: &Value, path: &str) -> Result<Arc<Vec<u
         let text = data.as_str().ok_or_else(|| bad(cmd, "`data` must be base64 text"))?;
         return base64_decode(text).map(Arc::new).ok_or_else(|| bad(cmd, "`data` is not valid base64"));
     }
-    load_pdf_bytes(s.state()?, path).ok_or_else(|| bad(cmd, format!("{path}: file not found")))
+    load_pdf_bytes(s.state()?, path).map_err(|e| bad(cmd, format!("{path}: {e}")))
 }
 
 /// Keep the PDF file `bytes` with the current drawing under the path its underlays save, `path`:
@@ -104,9 +104,40 @@ fn remember_pdf_bytes(s: &mut Session, path: &str, bytes: Arc<Vec<u8>>) -> Resul
 }
 
 /// The PDF file `path` names in the drawing `st`: the one kept with it under that path, else the
-/// file found for it (a relative path from the drawing's folder).
-fn load_pdf_bytes(st: &crate::DocState, path: &str) -> Option<Arc<Vec<u8>>> {
-    st.attached.pdf(path).or_else(|| super::image::read_file(path, st.path.as_deref()).ok().map(Arc::new))
+/// file found for it (a relative path from the drawing's folder). The error says why there is
+/// none, without the path.
+fn load_pdf_bytes(st: &crate::DocState, path: &str) -> std::result::Result<Arc<Vec<u8>>, String> {
+    match st.attached.pdf(path) {
+        Some(bytes) => Ok(bytes),
+        None => read_pdf(path, st.path.as_deref()).map(Arc::new),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn too_large() -> String {
+    format!("the file is larger than {} MB", draftcraft_doc::MAX_PDF_BYTES >> 20)
+}
+
+/// Read the PDF file saved as `path` in a drawing at `host`, up to [`MAX_PDF_BYTES`].
+#[cfg(not(target_arch = "wasm32"))]
+fn read_pdf(path: &str, host: Option<&str>) -> std::result::Result<Vec<u8>, String> {
+    let file = super::blocks::xref::locate_file(path, host)?;
+    let explain = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => "file not found".to_string(),
+        std::io::ErrorKind::PermissionDenied => format!("permission denied ({e})"),
+        std::io::ErrorKind::InvalidData => too_large(),
+        _ => format!("the file can't be read ({e})"),
+    };
+    // Refused by its length, before any of it is read.
+    if std::fs::metadata(&file).map_err(explain)?.len() > draftcraft_doc::MAX_PDF_BYTES as u64 {
+        return Err(too_large());
+    }
+    crate::capped_read::read_capped(&file, draftcraft_doc::MAX_PDF_BYTES).map_err(explain)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_pdf(_path: &str, _host: Option<&str>) -> std::result::Result<Vec<u8>, String> {
+    Err("files are not available on the web".into())
 }
 
 fn view_raster_key(key: &str) -> String {
@@ -241,9 +272,12 @@ pub(crate) fn after_open(s: &mut Session, i: usize) {
     let mut sizes: Vec<(String, (f64, f64))> = Vec::new();
     let mut files: Vec<PdfFile> = Vec::new();
     for (path, page, key) in &wanted {
-        let Some((_, pages, bytes)) = read_once(&mut files, s.docs.get(i), path, hooks.pages) else {
-            notes.push(format!("PDF underlay {path}: file not found"));
-            continue;
+        let (_, pages, bytes) = match read_once(&mut files, s.docs.get(i), path, hooks.pages) {
+            Ok(file) => file,
+            Err(e) => {
+                notes.push(format!("PDF underlay {path}: {e}"));
+                continue;
+            }
         };
         if let Some(size) = pages.as_ref().and_then(|pages| pages.get(*page).copied()) {
             sizes.push((key.clone(), size));
@@ -280,21 +314,30 @@ pub(crate) fn after_open(s: &mut Session, i: usize) {
 type PdfFile = (String, Option<Vec<(f64, f64)>>, Arc<Vec<u8>>);
 
 /// The PDF file the drawing `st` names as `path`, from `files`, where it is added the first time
-/// (each file is read once, whatever pages of it are shown); `None` when there is no such file.
+/// (each file is read once, whatever pages of it are shown and however its path is written); the
+/// error is why there is no such file.
 fn read_once<'a>(
     files: &'a mut Vec<PdfFile>,
     st: Option<&crate::DocState>,
     path: &str,
-    pages: fn(&[u8]) -> std::result::Result<Vec<(f64, f64)>, String>,
-) -> Option<&'a PdfFile> {
-    match files.iter().position(|(p, ..)| p == path) {
-        Some(at) => files.get(at),
-        None => {
-            let bytes = load_pdf_bytes(st?, path)?;
-            files.push((path.to_string(), pages(&bytes).ok(), bytes));
-            files.last()
-        }
+    pages: fn(&Arc<Vec<u8>>) -> std::result::Result<Vec<(f64, f64)>, String>,
+) -> std::result::Result<&'a PdfFile, String> {
+    if let Some(at) = files.iter().position(|(p, ..)| p == path) {
+        return files.get(at).ok_or_else(|| "file not found".to_string());
     }
+    let st = st.ok_or("the drawing is not open")?;
+    // `plan.pdf` and `.\plan.pdf` are one file, held once.
+    let source = super::image::source_of(st, path);
+    let same = source.and_then(|s| files.iter().find(|(p, ..)| super::image::source_of(st, p).as_ref() == Some(&s)));
+    let (sizes, bytes) = match same {
+        Some((_, sizes, bytes)) => (sizes.clone(), bytes.clone()),
+        None => {
+            let bytes = load_pdf_bytes(st, path)?;
+            (pages(&bytes).ok(), bytes)
+        }
+    };
+    files.push((path.to_string(), sizes, bytes));
+    files.last().ok_or_else(|| "file not found".to_string())
 }
 
 /// Give underlays the page sizes of `sizes` (by raster key), and their display clip.
@@ -415,7 +458,7 @@ fn run_refresh(s: &mut Session, p: &Value) -> Result<Value> {
         last_dpi = want_dpi;
         let want_px_w = (img.size.x / POINTS_PER_INCH) * want_dpi;
         let ppp = px_per_unit * img.u.xy().len();
-        let Some(bytes) = load_pdf_bytes(s.state()?, path) else { continue };
+        let Ok(bytes) = load_pdf_bytes(s.state()?, path) else { continue };
         remember_pdf_bytes(s, path, bytes.clone())?;
         let page_is_sharp = rasters.get(key).is_some_and(|r| f64::from(r.width()) >= want_px_w * 0.9);
         if !page_is_sharp && let Ok(r) = (hooks.rasterize)(&bytes, *page, want_dpi) {
@@ -672,8 +715,10 @@ fn page_count(s: &Session, path: &str) -> Result<usize> {
     use super::image::refused;
     let hooks = pdf_hooks().ok_or_else(|| refused("PDF files can't be read in this build"))?;
     let st = s.state()?;
-    let bytes = Some(path).filter(|p| p.len() <= MAX_PATH).and_then(|p| load_pdf_bytes(st, p));
-    let bytes = bytes.ok_or_else(|| refused(format!("{path}: file not found")))?;
+    if path.len() > MAX_PATH {
+        return Err(refused("`path` is too long"));
+    }
+    let bytes = load_pdf_bytes(st, path).map_err(|e| refused(format!("{path}: {e}")))?;
     let pages = (hooks.pages)(&bytes).map_err(|e| refused(format!("{path}: {e}")))?.len();
     if pages == 0 {
         return Err(refused(format!("{path} has no pages")));
@@ -807,5 +852,24 @@ mod tests {
         assert_eq!(color(Some(Rgb(0, 0, 0))), Color::Index(7));
         assert_eq!(color(Some(Rgb(1, 2, 3))), Color::True(Rgb(1, 2, 3)));
         assert_eq!(color(None), Color::ByLayer);
+    }
+
+    /// Pages of one file, under one spelling of its path or two, share one copy of its bytes.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn one_file_is_held_once() {
+        let dir = std::env::temp_dir().join(format!("draftcraft-pdf-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("site.pdf"), b"%PDF").unwrap();
+        let mut s = Session::new();
+        s.state_mut().unwrap().path = Some(dir.join("plan.dwg").to_string_lossy().into_owned());
+        let st = s.state().unwrap();
+        let mut files = Vec::new();
+        let pages: fn(&Arc<Vec<u8>>) -> std::result::Result<Vec<(f64, f64)>, String> = |_| Ok(vec![(1.0, 1.0)]);
+        let first = read_once(&mut files, Some(st), "site.pdf", pages).unwrap().2.clone();
+        let again = read_once(&mut files, Some(st), "site.pdf", pages).unwrap().2.clone();
+        let spelled = read_once(&mut files, Some(st), "./site.pdf", pages).unwrap().2.clone();
+        assert!(Arc::ptr_eq(&first, &again) && Arc::ptr_eq(&first, &spelled));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -13,6 +13,9 @@ How to write it (see AGENTS.md):
 
 ### Fixed
 - Fields in block attributes, such as view title and title block numbers, are no longer lost when a DWG or DXF is opened and saved.
+- PDF underlays can be up to 2000 MB (before, 256 MB), so large plan sets load.
+- A PDF underlay that can't be loaded says why (too large, no permission, not a valid PDF) instead of "file not found", also in the Attach PDF Underlay dialog.
+- A large PDF is no longer copied in memory every time a page of it is drawn.
 
 ## 3.6.0
 

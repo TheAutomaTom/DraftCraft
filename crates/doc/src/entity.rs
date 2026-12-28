@@ -66,7 +66,7 @@ pub use common::{Common, Handle, Lineweight, RawTag, Transparency, XRecord};
 pub use curves::{Arc, Circle, Ellipse, Face3d, Line, LwPolyline, Point, PolyfaceMesh, Polyline3d, RayLine, Solid};
 pub use dim::{AssocSnap, DimAssoc, DimBreak, DimKind, DimMarks, Dimension, Inspection, JoggedRadius, Leader, MLeader};
 pub use fill::{Gradient, Hatch, HatchEdge, HatchLoop};
-pub use layout::{Image, POINTS_PER_INCH, Table, TableCell, Underlay, UnderlayKind, Viewport};
+pub use layout::{Image, MAX_PDF_BYTES, POINTS_PER_INCH, Table, TableCell, Underlay, UnderlayKind, Viewport};
 pub use text::{HAlign, MText, MTextBackground, MTextColumnType, MTextColumns, Text, VAlign};
 pub use wipeout::Wipeout;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

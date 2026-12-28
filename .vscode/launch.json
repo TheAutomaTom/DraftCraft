@@ -1,0 +1,19 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug DraftCraft",
+      "cargo": {
+        "args": ["build", "-p", "draftcraft", "--bin", "draftcraft"],
+        "env": {
+          "CARGO_PROFILE_DEV_DEBUG": "full",
+          "CARGO_PROFILE_DEV_OPT_LEVEL": "0"
+        }
+      },
+      "args": ["--sample"],
+      "cwd": "${workspaceFolder}"
+    }
+  ]
+}
